@@ -1,0 +1,1027 @@
+--[[
+    PortalSkull Dimensional Pistol (Client-Side Visual Illusion)
+    Target Environment : Roblox Executor (Luau)
+    Visibility         : Screen-Only Camera ViewModel (Invisible to other players)
+    Disintegration     : Client-side character & nameplate removal illusion
+    Restoration        : Automatically restores all targets when LocalPlayer dies or resets once
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local Debris = game:GetService("Debris")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- Clean up previous execution instance if re-executed
+local ENV = (typeof(getgenv) == "function" and getgenv()) or _G
+if ENV.__PORTAL_SKULL_GUN_CLEANUP then
+    pcall(ENV.__PORTAL_SKULL_GUN_CLEANUP)
+end
+
+local CONFIG = {
+    EquipKey = Enum.KeyCode.E,
+    AutoEquip = true,
+    ChargeTime = 0.45,
+    BeamRange = 450,
+    BeamDuration = 0.24,
+    Cooldown = 0.25,
+    ShakeIntensity = 1.35,
+    GroundShockwave = true,
+    DissolveDuration = 0.55,
+    CrosshairStyle = "Portal",
+    EnergyColor = Color3.fromRGB(57, 255, 20),
+    CoreColor = Color3.fromRGB(217, 255, 209),
+    GunBodyColor = Color3.fromRGB(16, 17, 21),
+    GunMetalColor = Color3.fromRGB(28, 31, 38),
+    SkullColor = Color3.fromRGB(24, 26, 30),
+}
+
+local State = {
+    Equipped = CONFIG.AutoEquip,
+    IsCharging = false,
+    IsFiring = false,
+    ChargeAlpha = 0,
+    LastFireTime = 0,
+    CameraTrauma = 0,
+    RecoilOffset = 0,
+    RecoilPitch = 0,
+    SwayOffset = CFrame.new(),
+    Connections = {},
+    Disintegrated = {}, -- [Model] = { Parts = {}, Humanoid = ..., Guards = {} }
+    TargetCount = 0,
+    Destroyed = false,
+}
+
+local TriggerChargeAndFire
+
+local function TrackConnection(conn)
+    table.insert(State.Connections, conn)
+    return conn
+end
+
+local function GetSafeGuiParent()
+    if typeof(gethui) == "function" then
+        local ok, res = pcall(gethui)
+        if ok and res then return res end
+    end
+    local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and coreGui then
+        local okTest = pcall(function() local f = Instance.new("Folder"); f.Parent = coreGui; f:Destroy() end)
+        if okTest then return coreGui end
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- ============================================================================
+-- 1. SCREEN-ONLY ONE-HANDED BLACK SKULL PISTOL VIEWMODEL (CAMERA CHILD ONLY)
+-- ============================================================================
+local ViewModelFolder = Instance.new("Model")
+ViewModelFolder.Name = "__PortalSkullViewModel_LocalOnly"
+
+local PivotPart = Instance.new("Part")
+PivotPart.Name = "RootPivot"
+PivotPart.Size = Vector3.new(0.1, 0.1, 0.1)
+PivotPart.Transparency = 1
+PivotPart.CanCollide = false
+PivotPart.CanQuery = false
+PivotPart.CanTouch = false
+PivotPart.Anchored = true
+PivotPart.Massless = true
+PivotPart.CastShadow = false
+PivotPart.CFrame = CFrame.new(0, 0, 0)
+PivotPart.Parent = ViewModelFolder
+ViewModelFolder.PrimaryPart = PivotPart
+
+local function CreateWeaponPart(props)
+    local p = Instance.new(props.Class or "Part")
+    p.Name = props.Name or "WeaponPart"
+    p.Size = props.Size or Vector3.new(0.2, 0.2, 0.2)
+    p.Color = props.Color or CONFIG.GunBodyColor
+    p.Material = props.Material or Enum.Material.SmoothPlastic
+    p.Transparency = props.Transparency or 0
+    p.Reflectance = props.Reflectance or 0
+    p.Anchored = true
+    p.CanCollide = false
+    p.CanQuery = false
+    p.CanTouch = false
+    p.Massless = true
+    p.CastShadow = false
+    p.CFrame = PivotPart.CFrame * (props.Offset or CFrame.new())
+    if props.Shape and p:IsA("Part") then
+        p.Shape = props.Shape
+    end
+    if props.MeshType then
+        local mesh = Instance.new("SpecialMesh")
+        mesh.MeshType = props.MeshType
+        if props.MeshScale then
+            mesh.Scale = props.MeshScale
+        end
+        mesh.Parent = p
+    end
+    p.Parent = ViewModelFolder
+    return p
+end
+
+-- Ergonomic Compact Grip & Magazine Base
+local Grip = CreateWeaponPart({
+    Name = "Grip",
+    Size = Vector3.new(0.24, 0.72, 0.32),
+    Color = CONFIG.GunBodyColor,
+    Material = Enum.Material.Fabric,
+    Offset = CFrame.new(0, -0.34, 0.36) * CFrame.Angles(math.rad(16), 0, 0),
+})
+
+CreateWeaponPart({
+    Name = "MagPlate",
+    Size = Vector3.new(0.26, 0.08, 0.35),
+    Color = CONFIG.GunMetalColor,
+    Material = Enum.Material.Metal,
+    Offset = CFrame.new(0, -0.71, 0.46) * CFrame.Angles(math.rad(16), 0, 0),
+})
+
+-- Trigger Guard & Trigger
+CreateWeaponPart({
+    Name = "TriggerGuardBottom",
+    Size = Vector3.new(0.08, 0.05, 0.34),
+    Color = CONFIG.GunMetalColor,
+    Material = Enum.Material.Metal,
+    Offset = CFrame.new(0, -0.22, 0.08),
+})
+
+CreateWeaponPart({
+    Name = "Trigger",
+    Size = Vector3.new(0.05, 0.14, 0.06),
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Offset = CFrame.new(0, -0.13, 0.12) * CFrame.Angles(math.rad(-20), 0, 0),
+})
+
+-- Main Receiver & Matte Black Slide
+local Frame = CreateWeaponPart({
+    Name = "ReceiverFrame",
+    Size = Vector3.new(0.28, 0.22, 1.18),
+    Color = CONFIG.GunBodyColor,
+    Material = Enum.Material.SmoothPlastic,
+    Offset = CFrame.new(0, -0.02, -0.06),
+})
+
+local Slide = CreateWeaponPart({
+    Name = "UpperSlide",
+    Size = Vector3.new(0.30, 0.24, 1.24),
+    Color = Color3.fromRGB(12, 13, 16),
+    Material = Enum.Material.Metal,
+    Reflectance = 0.08,
+    Offset = CFrame.new(0, 0.14, -0.06),
+})
+
+-- Rick & Morty Style Dimensional Portal Energy Chamber on Top
+CreateWeaponPart({
+    Name = "VialCapBack",
+    Size = Vector3.new(0.18, 0.18, 0.10),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.GunMetalColor,
+    Material = Enum.Material.Metal,
+    Offset = CFrame.new(0, 0.34, 0.32) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+CreateWeaponPart({
+    Name = "VialCapFront",
+    Size = Vector3.new(0.18, 0.18, 0.10),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.GunMetalColor,
+    Material = Enum.Material.Metal,
+    Offset = CFrame.new(0, 0.34, -0.18) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+local EnergyVialGlass = CreateWeaponPart({
+    Name = "EnergyVialGlass",
+    Size = Vector3.new(0.16, 0.16, 0.44),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.CoreColor,
+    Material = Enum.Material.Glass,
+    Transparency = 0.48,
+    Offset = CFrame.new(0, 0.34, 0.07) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+local EnergyCore = CreateWeaponPart({
+    Name = "EnergyCore",
+    Size = Vector3.new(0.10, 0.10, 0.40),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Offset = CFrame.new(0, 0.34, 0.07) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+-- Sculpted Black Skull Motif Mounted on Side & Upper Shroud
+local function BuildSkullMotif(sideSign)
+    local xOffset = sideSign * 0.16
+    CreateWeaponPart({
+        Name = "SkullCranium",
+        Size = Vector3.new(0.10, 0.18, 0.18),
+        MeshType = Enum.MeshType.Sphere,
+        Color = CONFIG.SkullColor,
+        Material = Enum.Material.SmoothPlastic,
+        Offset = CFrame.new(xOffset, 0.13, -0.05),
+    })
+    CreateWeaponPart({
+        Name = "SkullJaw",
+        Size = Vector3.new(0.08, 0.09, 0.11),
+        Color = CONFIG.SkullColor,
+        Material = Enum.Material.SmoothPlastic,
+        Offset = CFrame.new(xOffset, 0.03, -0.06),
+    })
+    local eyeL = CreateWeaponPart({
+        Name = "SkullEyeA",
+        Size = Vector3.new(0.04, 0.045, 0.045),
+        MeshType = Enum.MeshType.Sphere,
+        Color = CONFIG.EnergyColor,
+        Material = Enum.Material.Neon,
+        Offset = CFrame.new(xOffset + sideSign * 0.035, 0.12, -0.09),
+    })
+    local eyeR = CreateWeaponPart({
+        Name = "SkullEyeB",
+        Size = Vector3.new(0.04, 0.045, 0.045),
+        MeshType = Enum.MeshType.Sphere,
+        Color = CONFIG.EnergyColor,
+        Material = Enum.Material.Neon,
+        Offset = CFrame.new(xOffset + sideSign * 0.035, 0.12, -0.01),
+    })
+    return eyeL, eyeR
+end
+
+local LeftSkullEyeA, LeftSkullEyeB = BuildSkullMotif(-1)
+local RightSkullEyeA, RightSkullEyeB = BuildSkullMotif(1)
+
+-- Front Dorsal Skull Crest (Visible along top sightline)
+CreateWeaponPart({
+    Name = "DorsalSkullCrest",
+    Size = Vector3.new(0.20, 0.14, 0.22),
+    MeshType = Enum.MeshType.Sphere,
+    Color = CONFIG.SkullColor,
+    Material = Enum.Material.SmoothPlastic,
+    Offset = CFrame.new(0, 0.25, -0.44),
+})
+
+local DorsalEyeLeft = CreateWeaponPart({
+    Name = "DorsalEyeLeft",
+    Size = Vector3.new(0.045, 0.04, 0.05),
+    MeshType = Enum.MeshType.Sphere,
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Offset = CFrame.new(-0.048, 0.27, -0.52),
+})
+
+local DorsalEyeRight = CreateWeaponPart({
+    Name = "DorsalEyeRight",
+    Size = Vector3.new(0.045, 0.04, 0.05),
+    MeshType = Enum.MeshType.Sphere,
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Offset = CFrame.new(0.048, 0.27, -0.52),
+})
+
+-- Barrel & Muzzle Accelerator
+CreateWeaponPart({
+    Name = "BarrelTube",
+    Size = Vector3.new(0.18, 0.18, 0.42),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.GunMetalColor,
+    Material = Enum.Material.Metal,
+    Offset = CFrame.new(0, 0.12, -0.80) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+local MuzzleRing = CreateWeaponPart({
+    Name = "MuzzleRing",
+    Size = Vector3.new(0.24, 0.24, 0.06),
+    Shape = Enum.PartType.Cylinder,
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Offset = CFrame.new(0, 0.12, -0.96) * CFrame.Angles(0, math.rad(90), 0),
+})
+
+local MuzzleTip = CreateWeaponPart({
+    Name = "MuzzleTip",
+    Size = Vector3.new(0.12, 0.12, 0.12),
+    MeshType = Enum.MeshType.Sphere,
+    Color = CONFIG.CoreColor,
+    Material = Enum.Material.Neon,
+    Transparency = 0.2,
+    Offset = CFrame.new(0, 0.12, -1.04),
+})
+
+local MuzzleAttachment = Instance.new("Attachment")
+MuzzleAttachment.Name = "MuzzleAttachment"
+MuzzleAttachment.Parent = MuzzleTip
+
+local MuzzleLight = Instance.new("PointLight")
+MuzzleLight.Color = CONFIG.EnergyColor
+MuzzleLight.Range = 6
+MuzzleLight.Brightness = 0.8
+MuzzleLight.Parent = MuzzleTip
+
+local ChargeOrb = CreateWeaponPart({
+    Name = "ChargeOrb",
+    Size = Vector3.new(0.04, 0.04, 0.04),
+    MeshType = Enum.MeshType.Sphere,
+    Color = CONFIG.EnergyColor,
+    Material = Enum.Material.Neon,
+    Transparency = 1,
+    Offset = CFrame.new(0, 0.12, -1.08),
+})
+
+-- Store relative CFrames so the entire pistol moves as one rigid screen-only rig
+local PartRelativeOffsets = {}
+for _, child in ipairs(ViewModelFolder:GetChildren()) do
+    if child:IsA("BasePart") and child ~= PivotPart then
+        PartRelativeOffsets[child] = PivotPart.CFrame:ToObjectSpace(child.CFrame)
+    end
+end
+
+local function SyncViewModelParent()
+    if State.Destroyed then return end
+    Camera = Workspace.CurrentCamera
+    if State.Equipped and Camera then
+        if ViewModelFolder.Parent ~= Camera then
+            ViewModelFolder.Parent = Camera
+        end
+    else
+        ViewModelFolder.Parent = nil
+    end
+end
+SyncViewModelParent()
+
+-- ============================================================================
+-- 2. CROSSHAIR RETICLE & COMPACT STATUS HUD (CLIENT SCREEN ONLY)
+-- ============================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "__PortalSkullHUD"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 50
+ScreenGui.Parent = GetSafeGuiParent()
+
+local CrosshairHolder = Instance.new("Frame")
+CrosshairHolder.Name = "Crosshair"
+CrosshairHolder.Size = UDim2.fromOffset(72, 72)
+CrosshairHolder.Position = UDim2.fromScale(0.5, 0.5)
+CrosshairHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+CrosshairHolder.BackgroundTransparency = 1
+CrosshairHolder.Visible = State.Equipped
+CrosshairHolder.Parent = ScreenGui
+
+local CenterDot = Instance.new("Frame")
+CenterDot.Size = UDim2.fromOffset(4, 4)
+CenterDot.Position = UDim2.fromScale(0.5, 0.5)
+CenterDot.AnchorPoint = Vector2.new(0.5, 0.5)
+CenterDot.BackgroundColor3 = CONFIG.CoreColor
+CenterDot.BorderSizePixel = 0
+CenterDot.Parent = CrosshairHolder
+local DotCorner = Instance.new("UICorner")
+DotCorner.CornerRadius = UDim.new(1, 0)
+DotCorner.Parent = CenterDot
+
+local OuterRing = Instance.new("Frame")
+OuterRing.Size = UDim2.fromOffset(36, 36)
+OuterRing.Position = UDim2.fromScale(0.5, 0.5)
+OuterRing.AnchorPoint = Vector2.new(0.5, 0.5)
+OuterRing.BackgroundTransparency = 1
+OuterRing.Parent = CrosshairHolder
+local RingCorner = Instance.new("UICorner")
+RingCorner.CornerRadius = UDim.new(1, 0)
+RingCorner.Parent = OuterRing
+local RingStroke = Instance.new("UIStroke")
+RingStroke.Color = CONFIG.EnergyColor
+RingStroke.Thickness = CONFIG.CrosshairStyle == "Portal" and 1.8 or 1.2
+RingStroke.Transparency = CONFIG.CrosshairStyle == "Portal" and 0.2 or 0.55
+RingStroke.Parent = OuterRing
+
+local function MakeTick(name, sizeX, sizeY, posX, posY)
+    local t = Instance.new("Frame")
+    t.Name = name
+    t.Size = UDim2.fromOffset(sizeX, sizeY)
+    t.Position = UDim2.new(0.5, posX, 0.5, posY)
+    t.AnchorPoint = Vector2.new(0.5, 0.5)
+    t.BackgroundColor3 = CONFIG.EnergyColor
+    t.BorderSizePixel = 0
+    t.Parent = CrosshairHolder
+    return t
+end
+
+local TickTop = MakeTick("TickTop", 2, 9, 0, -16)
+local TickBottom = MakeTick("TickBottom", 2, 9, 0, 16)
+local TickLeft = MakeTick("TickLeft", 9, 2, -16, 0)
+local TickRight = MakeTick("TickRight", 9, 2, 16, 0)
+
+-- Subtle Minimal Bottom-Center Hint Bar + Touch/Quick Buttons
+local HudBar = Instance.new("Frame")
+HudBar.Size = UDim2.fromOffset(340, 38)
+HudBar.Position = UDim2.new(0.5, 0, 1, -24)
+HudBar.AnchorPoint = Vector2.new(0.5, 1)
+HudBar.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
+HudBar.BackgroundTransparency = 0.22
+HudBar.BorderSizePixel = 0
+HudBar.Parent = ScreenGui
+local HudCorner = Instance.new("UICorner")
+HudCorner.CornerRadius = UDim.new(0, 8)
+HudCorner.Parent = HudBar
+local HudStroke = Instance.new("UIStroke")
+HudStroke.Color = Color3.fromRGB(255, 255, 255)
+HudStroke.Transparency = 0.88
+HudStroke.Thickness = 1
+HudStroke.Parent = HudBar
+
+local HudText = Instance.new("TextLabel")
+HudText.Size = UDim2.new(1, -16, 1, 0)
+HudText.Position = UDim2.fromOffset(8, 0)
+HudText.BackgroundTransparency = 1
+HudText.Font = Enum.Font.GothamMedium
+HudText.TextSize = 12
+HudText.TextColor3 = Color3.fromRGB(226, 232, 240)
+HudText.Text = "[E] ถือ/เก็บปืน  ·  คลิกซ้าย ยิง  ·  สลายแล้ว: 0"
+HudText.Parent = HudBar
+
+local function UpdateHudText()
+    local statusWord = State.Equipped and "พร้อมยิง" or "เก็บปืน"
+    HudText.Text = string.format(
+        "[E] %s  ·  คลิกซ้าย ยิง  ·  สลายแล้ว: %d (รีเซ็ตตัวละครเพื่อคืนค่า)",
+        statusWord,
+        State.TargetCount
+    )
+end
+UpdateHudText()
+
+-- Mobile / Touch Fire & Equip Controls (visible only on TouchEnabled devices)
+if UserInputService.TouchEnabled then
+    local MobileEquip = Instance.new("TextButton")
+    MobileEquip.Size = UDim2.fromOffset(88, 38)
+    MobileEquip.Position = UDim2.new(1, -20, 0.5, -50)
+    MobileEquip.AnchorPoint = Vector2.new(1, 0.5)
+    MobileEquip.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+    MobileEquip.TextColor3 = CONFIG.EnergyColor
+    MobileEquip.Font = Enum.Font.GothamBold
+    MobileEquip.TextSize = 13
+    MobileEquip.Text = "ถือ/เก็บ"
+    MobileEquip.Parent = ScreenGui
+    Instance.new("UICorner", MobileEquip).CornerRadius = UDim.new(0, 8)
+
+    local MobileFire = Instance.new("TextButton")
+    MobileFire.Size = UDim2.fromOffset(88, 52)
+    MobileFire.Position = UDim2.new(1, -20, 0.5, 10)
+    MobileFire.AnchorPoint = Vector2.new(1, 0.5)
+    MobileFire.BackgroundColor3 = CONFIG.EnergyColor
+    MobileFire.TextColor3 = Color3.fromRGB(10, 14, 10)
+    MobileFire.Font = Enum.Font.GothamBold
+    MobileFire.TextSize = 14
+    MobileFire.Text = "ยิงลำแสง"
+    MobileFire.Parent = ScreenGui
+    Instance.new("UICorner", MobileFire).CornerRadius = UDim.new(0, 10)
+
+    TrackConnection(MobileEquip.MouseButton1Click:Connect(function()
+        State.Equipped = not State.Equipped
+        CrosshairHolder.Visible = State.Equipped
+        SyncViewModelParent()
+        UpdateHudText()
+    end))
+
+    TrackConnection(MobileFire.MouseButton1Down:Connect(function()
+        if State.Equipped then
+            task.spawn(function() TriggerChargeAndFire() end)
+        end
+    end))
+end
+
+-- ============================================================================
+-- 3. CLIENT-SIDE DISINTEGRATION ILLUSION & ONE-RESET FULL RESTORATION
+-- ============================================================================
+local function FindTargetCharacter(hitInstance)
+    if not hitInstance then return nil end
+    local current = hitInstance
+    while current and current ~= Workspace do
+        if current:IsA("Model") then
+            local hum = current:FindFirstChildOfClass("Humanoid")
+            if hum and current ~= LocalPlayer.Character then
+                return current, hum
+            end
+        end
+        current = current.Parent
+    end
+    return nil, nil
+end
+
+local function SpawnDisintegrateBurst(part)
+    if not part or not part:IsA("BasePart") then return end
+    local ghost = Instance.new("Part")
+    ghost.Size = part.Size * 0.85
+    ghost.CFrame = part.CFrame
+    ghost.Anchored = true
+    ghost.CanCollide = false
+    ghost.CanQuery = false
+    ghost.CanTouch = false
+    ghost.Material = Enum.Material.Neon
+    ghost.Color = CONFIG.EnergyColor
+    ghost.Transparency = 0.25
+    ghost.Parent = Workspace
+
+    local emitter = Instance.new("ParticleEmitter")
+    emitter.Color = ColorSequence.new(CONFIG.CoreColor, CONFIG.EnergyColor)
+    emitter.Size = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.42),
+        NumberSequenceKeypoint.new(1, 0),
+    })
+    emitter.Lifetime = NumberRange.new(0.35, CONFIG.DissolveDuration + 0.25)
+    emitter.Speed = NumberRange.new(4, 14)
+    emitter.SpreadAngle = Vector2.new(180, 180)
+    emitter.Rate = 0
+    emitter.Parent = ghost
+    emitter:Emit(18)
+
+    local tween = TweenService:Create(
+        ghost,
+        TweenInfo.new(CONFIG.DissolveDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        {
+            Transparency = 1,
+            Size = ghost.Size * 0.15,
+            CFrame = ghost.CFrame * CFrame.new(0, 1.4, 0) * CFrame.Angles(0.5, 0.8, 0.3),
+        }
+    )
+    tween:Play()
+    Debris:AddItem(ghost, CONFIG.DissolveDuration + 0.6)
+end
+
+local function HideDescendantLocally(record, obj)
+    if obj:IsA("BasePart") then
+        if not record.Parts[obj] then
+            record.Parts[obj] = {
+                Transparency = obj.Transparency,
+                LocalTransparencyModifier = obj.LocalTransparencyModifier,
+                CanCollide = obj.CanCollide,
+                CastShadow = obj.CastShadow,
+            }
+        end
+        obj.Transparency = 1
+        obj.LocalTransparencyModifier = 1
+        obj.CanCollide = false
+        obj.CastShadow = false
+    elseif obj:IsA("Decal") or obj:IsA("Texture") then
+        if not record.Decals[obj] then
+            record.Decals[obj] = { Transparency = obj.Transparency }
+        end
+        obj.Transparency = 1
+    elseif obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
+        if not record.Guis[obj] then
+            record.Guis[obj] = { Enabled = obj.Enabled }
+        end
+        obj.Enabled = false
+    elseif obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail") or obj:IsA("Light") then
+        if not record.Effects[obj] then
+            record.Effects[obj] = { Enabled = obj.Enabled }
+        end
+        obj.Enabled = false
+    elseif obj:IsA("Humanoid") then
+        record.Humanoid = obj
+        record.HumanoidState = {
+            DisplayDistanceType = obj.DisplayDistanceType,
+            HealthDisplayType = obj.HealthDisplayType,
+            NameDisplayDistance = obj.NameDisplayDistance,
+        }
+        obj.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        obj.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+        obj.NameDisplayDistance = 0
+    end
+end
+
+local function DisintegrateTarget(targetModel, humanoid)
+    if not targetModel or State.Disintegrated[targetModel] then return end
+
+    local record = {
+        Parts = {},
+        Decals = {},
+        Guis = {},
+        Effects = {},
+        Humanoid = humanoid,
+        HumanoidState = nil,
+        Guards = {},
+    }
+    State.Disintegrated[targetModel] = record
+    State.TargetCount += 1
+    UpdateHudText()
+
+    -- Visual ash/portal burst before vanishing
+    for _, obj in ipairs(targetModel:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Transparency < 0.95 then
+            SpawnDisintegrateBurst(obj)
+        end
+    end
+
+    -- Hide all parts, face decals, overhead nameplates, and effects strictly locally
+    for _, obj in ipairs(targetModel:GetDescendants()) do
+        HideDescendantLocally(record, obj)
+    end
+    if humanoid then
+        HideDescendantLocally(record, humanoid)
+    end
+
+    -- Keep newly added accessories/nameplates hidden until local player resets
+    table.insert(record.Guards, targetModel.DescendantAdded:Connect(function(desc)
+        if State.Disintegrated[targetModel] then
+            HideDescendantLocally(record, desc)
+        end
+    end))
+
+    -- Re-assert invisibility every frame in case the target's character updates animations/states
+    table.insert(record.Guards, RunService.RenderStepped:Connect(function()
+        if not State.Disintegrated[targetModel] or not targetModel.Parent then return end
+        for part, _ in pairs(record.Parts) do
+            if part.Parent then
+                part.Transparency = 1
+                part.LocalTransparencyModifier = 1
+                part.CanCollide = false
+            end
+        end
+        for gui, _ in pairs(record.Guis) do
+            if gui.Parent then
+                gui.Enabled = false
+            end
+        end
+        if record.Humanoid and record.Humanoid.Parent then
+            record.Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+            record.Humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+        end
+    end))
+end
+
+local function RestoreAllTargets()
+    for targetModel, record in pairs(State.Disintegrated) do
+        for _, guardConn in ipairs(record.Guards) do
+            pcall(function() guardConn:Disconnect() end)
+        end
+        if targetModel and targetModel.Parent then
+            for part, saved in pairs(record.Parts) do
+                if part and part.Parent then
+                    part.Transparency = saved.Transparency
+                    part.LocalTransparencyModifier = saved.LocalTransparencyModifier
+                    part.CanCollide = saved.CanCollide
+                    part.CastShadow = saved.CastShadow
+                end
+            end
+            for decal, saved in pairs(record.Decals) do
+                if decal and decal.Parent then
+                    decal.Transparency = saved.Transparency
+                end
+            end
+            for gui, saved in pairs(record.Guis) do
+                if gui and gui.Parent then
+                    gui.Enabled = saved.Enabled
+                end
+            end
+            for fx, saved in pairs(record.Effects) do
+                if fx and fx.Parent then
+                    fx.Enabled = saved.Enabled
+                end
+            end
+            if record.Humanoid and record.Humanoid.Parent and record.HumanoidState then
+                record.Humanoid.DisplayDistanceType = record.HumanoidState.DisplayDistanceType
+                record.Humanoid.HealthDisplayType = record.HumanoidState.HealthDisplayType
+                record.Humanoid.NameDisplayDistance = record.HumanoidState.NameDisplayDistance
+            end
+        end
+        State.Disintegrated[targetModel] = nil
+    end
+    State.TargetCount = 0
+    UpdateHudText()
+end
+
+-- Hook LocalPlayer Death / Reset Once -> Restore Everyone Immediately
+local function BindCharacterResetListener(character)
+    if not character then return end
+    local hum = character:WaitForChild("Humanoid", 5)
+    if hum then
+        TrackConnection(hum.Died:Connect(function()
+            RestoreAllTargets()
+        end))
+    end
+end
+
+if LocalPlayer.Character then
+    BindCharacterResetListener(LocalPlayer.Character)
+end
+TrackConnection(LocalPlayer.CharacterAdded:Connect(function(newChar)
+    RestoreAllTargets()
+    BindCharacterResetListener(newChar)
+end))
+
+-- ============================================================================
+-- 4. BEAM RENDERING, GROUND SHOCKWAVE & SEISMIC CAMERA SHAKE
+-- ============================================================================
+local function SpawnBeamAndImpact(startPos, endPos, hitNormal)
+    local distance = (endPos - startPos).Magnitude
+    local midPoint = startPos:Lerp(endPos, 0.5)
+
+    -- Layered Neon Cylinder Beam (Zero external textures required)
+    local outerBeam = Instance.new("Part")
+    outerBeam.Name = "PortalBeamOuter"
+    outerBeam.Anchored = true
+    outerBeam.CanCollide = false
+    outerBeam.CanQuery = false
+    outerBeam.CanTouch = false
+    outerBeam.Material = Enum.Material.Neon
+    outerBeam.Color = CONFIG.EnergyColor
+    outerBeam.Transparency = 0.25
+    outerBeam.Size = Vector3.new(0.42, 0.42, distance)
+    outerBeam.CFrame = CFrame.lookAt(midPoint, endPos)
+    outerBeam.Parent = Workspace
+
+    local innerBeam = Instance.new("Part")
+    innerBeam.Name = "PortalBeamCore"
+    innerBeam.Anchored = true
+    innerBeam.CanCollide = false
+    innerBeam.CanQuery = false
+    innerBeam.CanTouch = false
+    innerBeam.Material = Enum.Material.Neon
+    innerBeam.Color = CONFIG.CoreColor
+    innerBeam.Transparency = 0
+    innerBeam.Size = Vector3.new(0.16, 0.16, distance)
+    innerBeam.CFrame = CFrame.lookAt(midPoint, endPos)
+    innerBeam.Parent = Workspace
+
+    TweenService:Create(
+        outerBeam,
+        TweenInfo.new(CONFIG.BeamDuration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = Vector3.new(0.05, 0.05, distance), Transparency = 1 }
+    ):Play()
+    TweenService:Create(
+        innerBeam,
+        TweenInfo.new(CONFIG.BeamDuration * 0.85, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = Vector3.new(0.02, 0.02, distance), Transparency = 1 }
+    ):Play()
+    Debris:AddItem(outerBeam, CONFIG.BeamDuration + 0.1)
+    Debris:AddItem(innerBeam, CONFIG.BeamDuration + 0.1)
+
+    -- Ground / Surface Seismic Shockwave Ripple
+    if CONFIG.GroundShockwave then
+        local normal = hitNormal or Vector3.new(0, 1, 0)
+        local shockCF = CFrame.lookAt(endPos + normal * 0.06, endPos + normal * 1.06)
+
+        local shockRing = Instance.new("Part")
+        shockRing.Anchored = true
+        shockRing.CanCollide = false
+        shockRing.CanQuery = false
+        shockRing.CanTouch = false
+        shockRing.Material = Enum.Material.Neon
+        shockRing.Color = CONFIG.EnergyColor
+        shockRing.Transparency = 0.15
+        shockRing.Size = Vector3.new(1.2, 1.2, 0.12)
+        shockRing.CFrame = shockCF
+        shockRing.Parent = Workspace
+
+        local scorch = Instance.new("Part")
+        scorch.Anchored = true
+        scorch.CanCollide = false
+        scorch.CanQuery = false
+        scorch.CanTouch = false
+        scorch.Shape = Enum.PartType.Cylinder
+        scorch.Material = Enum.Material.Neon
+        scorch.Color = CONFIG.CoreColor
+        scorch.Transparency = 0.2
+        scorch.Size = Vector3.new(0.14, 1.8, 1.8)
+        scorch.CFrame = shockCF * CFrame.Angles(0, math.rad(90), 0)
+        scorch.Parent = Workspace
+
+        TweenService:Create(
+            shockRing,
+            TweenInfo.new(0.45, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+            { Size = Vector3.new(14, 14, 0.04), Transparency = 1 }
+        ):Play()
+        TweenService:Create(
+            scorch,
+            TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Size = Vector3.new(0.05, 8.5, 8.5), Transparency = 1 }
+        ):Play()
+
+        -- Seismic micro-debris shards bouncing from ground impact
+        for i = 1, 8 do
+            local shard = Instance.new("Part")
+            shard.Size = Vector3.new(0.28, 0.28, 0.28)
+            shard.Material = Enum.Material.Neon
+            shard.Color = (i % 2 == 0) and CONFIG.EnergyColor or Color3.fromRGB(30, 32, 36)
+            shard.Anchored = true
+            shard.CanCollide = false
+            shard.CanQuery = false
+            shard.CFrame = CFrame.new(endPos + normal * 0.3)
+            shard.Parent = Workspace
+
+            local angle = (i / 8) * math.pi * 2
+            local radial = Vector3.new(math.cos(angle) * 4.5, 2.5 + math.random() * 2, math.sin(angle) * 4.5)
+            TweenService:Create(
+                shard,
+                TweenInfo.new(0.42, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                {
+                    Position = endPos + radial,
+                    Size = Vector3.new(0.04, 0.04, 0.04),
+                    Transparency = 1,
+                }
+            ):Play()
+            Debris:AddItem(shard, 0.48)
+        end
+
+        Debris:AddItem(shockRing, 0.5)
+        Debris:AddItem(scorch, 0.6)
+    end
+end
+
+TriggerChargeAndFire = function()
+    if State.Destroyed or not State.Equipped or State.IsCharging or State.IsFiring then return end
+    if os.clock() - State.LastFireTime < CONFIG.Cooldown then return end
+
+    State.IsCharging = true
+    State.ChargeAlpha = 0
+    ChargeOrb.Transparency = 0.15
+
+    -- Muzzle Charge Sequence
+    local startT = os.clock()
+    while State.IsCharging and not State.Destroyed and State.Equipped do
+        local elapsed = os.clock() - startT
+        State.ChargeAlpha = math.clamp(elapsed / CONFIG.ChargeTime, 0, 1)
+        State.CameraTrauma = math.max(State.CameraTrauma, 0.18 * State.ChargeAlpha * CONFIG.ShakeIntensity)
+
+        local orbScale = 0.05 + (State.ChargeAlpha * 0.34)
+        ChargeOrb.Size = Vector3.new(orbScale, orbScale, orbScale)
+        ChargeOrb.Transparency = 0.5 - (State.ChargeAlpha * 0.45)
+        MuzzleLight.Brightness = 0.8 + State.ChargeAlpha * 3.8
+
+        if State.ChargeAlpha >= 1 then
+            break
+        end
+        RunService.RenderStepped:Wait()
+    end
+
+    if State.Destroyed or not State.Equipped then
+        State.IsCharging = false
+        State.ChargeAlpha = 0
+        ChargeOrb.Transparency = 1
+        return
+    end
+
+    State.IsCharging = false
+    State.IsFiring = true
+    State.LastFireTime = os.clock()
+    ChargeOrb.Transparency = 1
+    MuzzleLight.Brightness = 5.5
+
+    -- Raycast from Camera Center Crosshair
+    Camera = Workspace.CurrentCamera
+    local origin = Camera.CFrame.Position
+    local direction = Camera.CFrame.LookVector * CONFIG.BeamRange
+
+    local excludeList = { ViewModelFolder }
+    if LocalPlayer.Character then
+        table.insert(excludeList, LocalPlayer.Character)
+    end
+    for hiddenModel, _ in pairs(State.Disintegrated) do
+        table.insert(excludeList, hiddenModel)
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = excludeList
+    params.IgnoreWater = true
+
+    local result = Workspace:Raycast(origin, direction, params)
+    local hitPos = result and result.Position or (origin + direction)
+    local hitNormal = result and result.Normal or Vector3.new(0, 1, 0)
+
+    -- Fire Beam from ViewModel Muzzle Tip to HitPos
+    local muzzleWorldPos = MuzzleAttachment.WorldPosition
+    SpawnBeamAndImpact(muzzleWorldPos, hitPos, hitNormal)
+
+    -- Strong Recoil & Screen/Ground Shake Impulse
+    State.RecoilOffset = 0.28
+    State.RecoilPitch = math.rad(9)
+    State.CameraTrauma = math.min(1.6, State.CameraTrauma + (0.95 * CONFIG.ShakeIntensity))
+
+    -- Disintegrate Hit Character (Plus tight proximity sweep for forgiving aim)
+    if result and result.Instance then
+        local targetModel, targetHum = FindTargetCharacter(result.Instance)
+        if targetModel then
+            DisintegrateTarget(targetModel, targetHum)
+        end
+    end
+
+    task.delay(0.12, function()
+        MuzzleLight.Brightness = 0.8
+        State.IsFiring = false
+        State.ChargeAlpha = 0
+    end)
+end
+
+-- ============================================================================
+-- 5. INPUT & FRAME RENDER LOOP (VIEWMODEL SWAY + SCREEN SHAKE + CROSSHAIR)
+-- ============================================================================
+TrackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or State.Destroyed then return end
+
+    if input.KeyCode == CONFIG.EquipKey then
+        State.Equipped = not State.Equipped
+        CrosshairHolder.Visible = State.Equipped
+        SyncViewModelParent()
+        UpdateHudText()
+    elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if State.Equipped then
+            task.spawn(TriggerChargeAndFire)
+        end
+    end
+end))
+
+local TimeAcc = 0
+RunService:BindToRenderStep("__PortalSkullGunRender", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    if State.Destroyed then return end
+    TimeAcc += dt
+    Camera = Workspace.CurrentCamera
+    if not Camera then return end
+
+    -- 1. Apply Camera Screen & Ground Shake Trauma
+    if State.CameraTrauma > 0.001 then
+        local shake = (State.CameraTrauma ^ 1.8)
+        local rx = (math.noise(TimeAcc * 32, 1.3) * 0.028) * shake
+        local ry = (math.noise(TimeAcc * 32, 7.9) * 0.028) * shake
+        local rz = (math.noise(TimeAcc * 28, 13.1) * 0.042) * shake
+        local px = (math.noise(TimeAcc * 35, 21.4) * 0.22) * shake
+        local py = (math.noise(TimeAcc * 35, 34.8) * 0.22) * shake
+        Camera.CFrame = Camera.CFrame * CFrame.new(px, py, 0) * CFrame.Angles(rx, ry, rz)
+        State.CameraTrauma = math.max(0, State.CameraTrauma - dt * 2.1)
+    end
+
+    SyncViewModelParent()
+    if not State.Equipped then return end
+
+    -- 2. Dynamic Crosshair Target Detection & Charge Tighten
+    local spread = 16 - (State.ChargeAlpha * 8) + (State.RecoilOffset * 26)
+    TickTop.Position = UDim2.new(0.5, 0, 0.5, -spread)
+    TickBottom.Position = UDim2.new(0.5, 0, 0.5, spread)
+    TickLeft.Position = UDim2.new(0.5, -spread, 0.5, 0)
+    TickRight.Position = UDim2.new(0.5, spread, 0.5, 0)
+    local ringSize = math.clamp(36 - State.ChargeAlpha * 14 + State.RecoilOffset * 32, 18, 56)
+    OuterRing.Size = UDim2.fromOffset(ringSize, ringSize)
+
+    -- 3. Realistic One-Handed ViewModel Positioning + Sway + Recoil
+    local mouseDelta = UserInputService:GetMouseDelta()
+    local targetSway = CFrame.new(
+        math.clamp(-mouseDelta.X * 0.0028, -0.09, 0.09),
+        math.clamp(mouseDelta.Y * 0.0028, -0.09, 0.09),
+        0
+    ) * CFrame.Angles(
+        math.clamp(-mouseDelta.Y * 0.002, -0.08, 0.08),
+        math.clamp(-mouseDelta.X * 0.002, -0.08, 0.08),
+        0
+    )
+    State.SwayOffset = State.SwayOffset:Lerp(targetSway, math.clamp(dt * 12, 0, 1))
+
+    State.RecoilOffset = math.max(0, State.RecoilOffset - dt * 1.9)
+    State.RecoilPitch = math.max(0, State.RecoilPitch - dt * 0.9)
+
+    local bobX = math.cos(TimeAcc * 2.1) * 0.014
+    local bobY = math.sin(TimeAcc * 4.2) * 0.012
+    local chargeJitterX = State.IsCharging and (math.random() - 0.5) * 0.014 * State.ChargeAlpha or 0
+    local chargeJitterY = State.IsCharging and (math.random() - 0.5) * 0.014 * State.ChargeAlpha or 0
+
+    local baseOffset = CFrame.new(0.88 + bobX + chargeJitterX, -0.74 + bobY + chargeJitterY, -1.55 + State.RecoilOffset)
+        * CFrame.Angles(State.RecoilPitch + math.rad(1.5), math.rad(-4), math.rad(2))
+
+    PivotPart.CFrame = Camera.CFrame * baseOffset * State.SwayOffset
+
+    -- Pulse Skull Eyes & Top Energy Core
+    local pulse = 0.5 + 0.5 * math.sin(TimeAcc * (4 + State.ChargeAlpha * 16))
+    local glowColor = CONFIG.EnergyColor:Lerp(CONFIG.CoreColor, math.clamp(State.ChargeAlpha * 0.75 + pulse * 0.2, 0, 1))
+    EnergyCore.Color = glowColor
+    MuzzleRing.Color = glowColor
+    LeftSkullEyeA.Color = glowColor
+    LeftSkullEyeB.Color = glowColor
+    RightSkullEyeA.Color = glowColor
+    RightSkullEyeB.Color = glowColor
+    DorsalEyeLeft.Color = glowColor
+    DorsalEyeRight.Color = glowColor
+
+    for part, relCF in pairs(PartRelativeOffsets) do
+        if part.Parent then
+            part.CFrame = PivotPart.CFrame * relCF
+        end
+    end
+end)
+
+-- ============================================================================
+-- 6. CLEANUP HOOK FOR SAFE RE-EXECUTION
+-- ============================================================================
+ENV.__PORTAL_SKULL_GUN_CLEANUP = function()
+    State.Destroyed = true
+    pcall(function() RunService:UnbindFromRenderStep("__PortalSkullGunRender") end)
+    for _, conn in ipairs(State.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    pcall(RestoreAllTargets)
+    pcall(function() ViewModelFolder:Destroy() end)
+    pcall(function() ScreenGui:Destroy() end)
+end
